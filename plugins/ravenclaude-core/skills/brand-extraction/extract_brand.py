@@ -73,7 +73,13 @@ _RADIUS_RE = re.compile(r"border-radius\s*:\s*([^;{}]+)", re.IGNORECASE)
 _SVG_BLOCK_RE = re.compile(r"<svg\b[^>]*>.*?</svg>", re.IGNORECASE | re.DOTALL)
 
 # Words in a class/id/alt/src that strongly suggest a logo element.
-_LOGO_HINT_RE = re.compile(r"\b(logo|brand|wordmark|site-?title|masthead)\b", re.IGNORECASE)
+# `logo` also matches when embedded in a filename/class (logofooter, footerlogo, site_logo),
+# but not as the tail of another word (logout, logon, apologo, analogo, dialogo, prologo...).
+_LOGO_HINT_RE = re.compile(
+    r"(?<!apo)(?<!ana)(?<!dia)(?<!pro)(?<!epi)(?<!mono)logo(?!ut|n\b)"
+    r"|\b(?:brand|wordmark|site-?title|masthead)\b",
+    re.IGNORECASE,
+)
 
 # Color names we treat as "neutral" (background/text candidates, not brand hues).
 _NEUTRALS = {
@@ -1363,6 +1369,94 @@ def _identity_flags_from_brand(brand: dict) -> list[dict]:
     return flags
 
 
+# --------------------------------------------------------------------------- #
+# Stylesheet gathering (<link rel=stylesheet> + CSS @import)
+# --------------------------------------------------------------------------- #
+
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+# @import url(x) | url("x") | url('x') | "x" | 'x', then any media/supports/layer
+# conditions up to the terminating `;`.
+_CSS_IMPORT_RE = re.compile(
+    r"""@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s'"]*))\s*\)|"([^"]*)"|'([^']*)')[^;{}]*;?""",
+    re.IGNORECASE,
+)
+_MAX_IMPORT_DEPTH = 3
+_FONT_HOST_MARKERS = ("fonts.googleapis.com", "fonts.gstatic", "use.typekit")
+
+
+def _css_import_targets(css: str) -> list[str]:
+    """Raw @import targets in `css`, in order (comments stripped first)."""
+    out: list[str] = []
+    for m in _CSS_IMPORT_RE.finditer(_CSS_COMMENT_RE.sub("", css)):
+        target = next((g for g in m.groups() if g is not None), "").strip()
+        if target:
+            out.append(target)
+    return out
+
+
+def _collect_stylesheets(
+    page_url: str,
+    parser: _BrandParser,
+    notes: list[str],
+    *,
+    max_stylesheets: int,
+    timeout: int,
+) -> list[str]:
+    """Fetch <link> stylesheets plus every CSS @import (inline <style> and fetched sheets)
+    through the hardened `_fetch`, in discovery order.
+
+    Imports resolve against the importing sheet's URL (the page URL for inline <style>),
+    count toward `max_stylesheets`, are deduped by resolved URL, and stop at
+    `_MAX_IMPORT_DEPTH` so cycles terminate. Font-service imports are recorded on
+    `parser.font_links` and never fetched for token mining.
+    """
+    chunks: list[str] = []
+    seen: set[str] = set()
+    queue: list[tuple[str, int]] = []  # (absolute url, import depth; 0 = <link>)
+
+    def enqueue_imports(css: str, base: str, depth: int) -> None:
+        if depth > _MAX_IMPORT_DEPTH:
+            return
+        for target in _css_import_targets(css):
+            abs_url = urljoin(base, target)
+            if any(mk in abs_url for mk in _FONT_HOST_MARKERS):
+                if abs_url not in parser.font_links:
+                    parser.font_links.append(abs_url)
+            elif abs_url not in seen:
+                seen.add(abs_url)
+                queue.append((abs_url, depth))
+
+    for href in parser.stylesheet_hrefs:
+        abs_url = urljoin(page_url, href)
+        if abs_url not in seen:
+            seen.add(abs_url)
+            queue.append((abs_url, 0))
+    for block in parser.inline_styles:
+        enqueue_imports(block, page_url, 1)
+
+    fetched = imported = i = 0
+    while i < len(queue):
+        sheet_url, depth = queue[i]
+        i += 1
+        if fetched >= max_stylesheets:
+            notes.append(
+                f"Stopped after {max_stylesheets} stylesheets (--max-stylesheets to raise)."
+            )
+            break
+        body, _, sheet_err = _fetch(sheet_url, timeout, max_bytes=_MAX_CSS_BYTES)
+        if body is None:
+            notes.append(f"Stylesheet fetch failed ({sheet_url}): {sheet_err}")
+            continue
+        text = body.decode("utf-8", errors="replace")
+        chunks.append(text)
+        fetched += 1
+        imported += depth >= 1
+        enqueue_imports(text, sheet_url, depth + 1)
+    if imported:
+        notes.append(f"Followed {imported} @import stylesheet(s).")
+    return chunks
+
+
 def extract(
     url: str,
     out_dir: str,
@@ -1403,20 +1497,9 @@ def extract(
 
     # Gather CSS text: inline <style>, style attrs, then external stylesheets.
     css_chunks: list[str] = list(parser.inline_styles) + parser.style_attrs
-    fetched_sheets = 0
-    for href in parser.stylesheet_hrefs:
-        if fetched_sheets >= max_stylesheets:
-            notes.append(
-                f"Stopped after {max_stylesheets} stylesheets (--max-stylesheets to raise)."
-            )
-            break
-        sheet_url = urljoin(url, href)
-        body, _, sheet_err = _fetch(sheet_url, timeout, max_bytes=_MAX_CSS_BYTES)
-        if body is None:
-            notes.append(f"Stylesheet fetch failed ({sheet_url}): {sheet_err}")
-            continue
-        css_chunks.append(body.decode("utf-8", errors="replace"))
-        fetched_sheets += 1
+    css_chunks.extend(
+        _collect_stylesheets(url, parser, notes, max_stylesheets=max_stylesheets, timeout=timeout)
+    )
     css_text = "\n".join(css_chunks)
 
     # --- Design schema (declared CSS only; every dimension capture_method:"static") ---
